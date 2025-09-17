@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Game Client - World Map</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <canvas id="world-canvas" aria-label="World map"></canvas>
+
+    <script>
+      (function () {
+        const canvas = document.getElementById('world-canvas');
+        const ctx = canvas.getContext('2d', { alpha: false });
+
+        // Game state
+        let gameState = {
+          playerId: null,
+          players: {},
+          avatars: {},
+          myPlayer: null
+        };
+
+        // Viewport settings
+        const WORLD_SIZE = 2048;
+        let viewport = {
+          x: 0,
+          y: 0,
+          width: 0,
+          height: 0
+        };
+
+        // WebSocket connection
+        let socket = null;
+
+        // Avatar image cache
+        const avatarImageCache = new Map();
+
+        // Movement state tracking
+        const keysPressed = {
+          up: false,
+          down: false,
+          left: false,
+          right: false
+        };
+
+        // Movement interval for continuous movement
+        let movementInterval = null;
+
+        // Default map path; override with ?map=relative/path.png
+        const params = new URLSearchParams(window.location.search);
+        const queryMapSrc = params.get('map');
+        const candidateSources = (
+          queryMapSrc ? [queryMapSrc] : [
+            'assets/world-map.png',
+            'assets/world.png',
+            'assets/map.png',
+            'public/world-map.png',
+            'public/world.png',
+            'images/world-map.png',
+            'images/world.png',
+            'world-map.png',
+            'world.png',
+            'map.png'
+          ]
+        );
+
+        let mapImage = null;
+
+        function setCanvasSizeToViewport() {
+          // Match canvas internal size to CSS pixels; do not upscale for devicePixelRatio
+          const width = window.innerWidth;
+          const height = window.innerHeight;
+          if (canvas.width !== width) canvas.width = width;
+          if (canvas.height !== height) canvas.height = height;
+          
+          // Update viewport
+          viewport.width = width;
+          viewport.height = height;
+          
+          // Center viewport on player if we have one
+          if (gameState.myPlayer) {
+            updateViewportToCenterPlayer();
+          }
+        }
+
+        function updateViewportToCenterPlayer() {
+          if (!gameState.myPlayer) return;
+          
+          // Since we're now showing the entire map scaled to fit the screen,
+          // we don't need to adjust the viewport for centering
+          // The player will be positioned correctly based on their world coordinates
+        }
+
+        function worldToScreen(worldX, worldY) {
+          // Calculate scale to fill the screen
+          const scaleX = canvas.width / WORLD_SIZE;
+          const scaleY = canvas.height / WORLD_SIZE;
+          const scale = Math.max(scaleX, scaleY);
+          
+          // Calculate the scaled map size and position
+          const scaledMapWidth = WORLD_SIZE * scale;
+          const scaledMapHeight = WORLD_SIZE * scale;
+          const mapX = (canvas.width - scaledMapWidth) / 2;
+          const mapY = (canvas.height - scaledMapHeight) / 2;
+          
+          // Convert world coordinates to screen coordinates
+          return {
+            x: mapX + (worldX * scale),
+            y: mapY + (worldY * scale)
+          };
+        }
+
+        function screenToWorld(screenX, screenY) {
+          // Calculate scale to fill the screen
+          const scaleX = canvas.width / WORLD_SIZE;
+          const scaleY = canvas.height / WORLD_SIZE;
+          const scale = Math.max(scaleX, scaleY);
+          
+          // Calculate the scaled map size and position
+          const scaledMapWidth = WORLD_SIZE * scale;
+          const scaledMapHeight = WORLD_SIZE * scale;
+          const mapX = (canvas.width - scaledMapWidth) / 2;
+          const mapY = (canvas.height - scaledMapHeight) / 2;
+          
+          // Convert screen coordinates to world coordinates
+          return {
+            x: (screenX - mapX) / scale,
+            y: (screenY - mapY) / scale
+          };
+        }
+
+        function loadAvatarImage(base64Data, cacheKey) {
+          return new Promise((resolve, reject) => {
+            // Check cache first
+            if (avatarImageCache.has(cacheKey)) {
+              resolve(avatarImageCache.get(cacheKey));
+              return;
+            }
+
+            const img = new Image();
+            img.onload = function() {
+              avatarImageCache.set(cacheKey, img);
+              resolve(img);
+            };
+            img.onerror = function() {
+              reject(new Error('Failed to load avatar image'));
+            };
+            img.src = base64Data;
+          });
+        }
+
+        function clearCanvas() {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+
+        function connectToGameServer() {
+          socket = new WebSocket('wss://codepath-mmorg.onrender.com');
+          
+          socket.onopen = function() {
+            console.log('Connected to game server');
+            // Send join game message
+            const joinMessage = {
+              action: 'join_game',
+              username: 'Tim'
+            };
+            socket.send(JSON.stringify(joinMessage));
+          };
+          
+          socket.onmessage = function(event) {
+            try {
+              const message = JSON.parse(event.data);
+              handleServerMessage(message);
+            } catch (error) {
+              console.error('Error parsing server message:', error);
+            }
+          };
+          
+          socket.onclose = function() {
+            console.log('Disconnected from game server');
+            // Attempt to reconnect after 3 seconds
+            setTimeout(connectToGameServer, 3000);
+          };
+          
+          socket.onerror = function(error) {
+            console.error('WebSocket error:', error);
+          };
+        }
+
+        function sendMoveCommand(direction) {
+          if (socket && socket.readyState === WebSocket.OPEN) {
+            const moveMessage = {
+              action: 'move',
+              direction: direction
+            };
+            socket.send(JSON.stringify(moveMessage));
+            console.log('Sent move command:', direction);
+          }
+        }
+
+        function sendStopCommand() {
+          if (socket && socket.readyState === WebSocket.OPEN) {
+            const stopMessage = {
+              action: 'stop'
+            };
+            socket.send(JSON.stringify(stopMessage));
+            console.log('Sent stop command');
+          }
+        }
+
+        function startContinuousMovement() {
+          if (movementInterval) return; // Already running
+          
+          movementInterval = setInterval(() => {
+            const pressedKeys = Object.entries(keysPressed)
+              .filter(([key, pressed]) => pressed)
+              .map(([key]) => key);
+            
+            if (pressedKeys.length > 0) {
+              // Send move command for the first pressed key (prioritize first pressed)
+              const direction = pressedKeys[0];
+              sendMoveCommand(direction);
+            }
+          }, 100); // Send move command every 100ms
+          
+          console.log('Started continuous movement');
+        }
+
+        function stopContinuousMovement() {
+          if (movementInterval) {
+            clearInterval(movementInterval);
+            movementInterval = null;
+            sendStopCommand();
+            console.log('Stopped continuous movement');
+          }
+        }
+
+        function handleKeyDown(event) {
+          console.log('Key pressed:', event.code);
+          
+          // Prevent default browser behavior for arrow keys
+          if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code)) {
+            event.preventDefault();
+          }
+
+          let direction = null;
+          switch (event.code) {
+            case 'ArrowUp':
+              direction = 'up';
+              break;
+            case 'ArrowDown':
+              direction = 'down';
+              break;
+            case 'ArrowLeft':
+              direction = 'left';
+              break;
+            case 'ArrowRight':
+              direction = 'right';
+              break;
+          }
+
+          if (direction && !keysPressed[direction]) {
+            keysPressed[direction] = true;
+            console.log('Key pressed for direction:', direction);
+            
+            // Start continuous movement if this is the first key pressed
+            const anyKeyPressed = Object.values(keysPressed).some(pressed => pressed);
+            if (anyKeyPressed) {
+              startContinuousMovement();
+            }
+          }
+        }
+
+        function handleKeyUp(event) {
+          console.log('Key released:', event.code);
+          
+          let direction = null;
+          switch (event.code) {
+            case 'ArrowUp':
+              direction = 'up';
+              break;
+            case 'ArrowDown':
+              direction = 'down';
+              break;
+            case 'ArrowLeft':
+              direction = 'left';
+              break;
+            case 'ArrowRight':
+              direction = 'right';
+              break;
+          }
+
+          if (direction && keysPressed[direction]) {
+            keysPressed[direction] = false;
+            console.log('Released direction:', direction);
+            
+            // Check if any movement keys are still pressed
+            const anyKeyPressed = Object.values(keysPressed).some(pressed => pressed);
+            if (!anyKeyPressed) {
+              console.log('All keys released, stopping continuous movement');
+              stopContinuousMovement();
+            }
+          }
+        }
+
+        function handleServerMessage(message) {
+          console.log('Received message:', message);
+          
+          switch (message.action) {
+            case 'join_game':
+              if (message.success) {
+                gameState.playerId = message.playerId;
+                gameState.players = message.players;
+                gameState.avatars = message.avatars;
+                gameState.myPlayer = message.players[message.playerId];
+                updateViewportToCenterPlayer();
+                console.log('Joined game successfully:', gameState.myPlayer);
+                console.log('All players:', gameState.players);
+                console.log('All avatars:', gameState.avatars);
+              } else {
+                console.error('Failed to join game:', message.error);
+              }
+              break;
+              
+            case 'player_joined':
+              gameState.players[message.player.id] = message.player;
+              gameState.avatars[message.avatar.name] = message.avatar;
+              console.log('Player joined:', message.player);
+              break;
+              
+            case 'players_moved':
+              Object.assign(gameState.players, message.players);
+              console.log('Players moved:', message.players);
+              break;
+              
+            case 'player_left':
+              delete gameState.players[message.playerId];
+              console.log('Player left:', message.playerId);
+              break;
+          }
+        }
+
+        function draw() {
+          if (!mapImage) {
+            console.log('Map image not loaded yet');
+            // Draw a background color while waiting
+            ctx.fillStyle = '#202225';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '16px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+            ctx.fillText('Loading world map...', 16, 28);
+            return;
+          }
+          
+          clearCanvas();
+          
+          // Calculate scale to fill the screen
+          const scaleX = canvas.width / WORLD_SIZE;
+          const scaleY = canvas.height / WORLD_SIZE;
+          const scale = Math.max(scaleX, scaleY); // Use the larger scale to fill the screen
+          
+          // Calculate the scaled map size
+          const scaledMapWidth = WORLD_SIZE * scale;
+          const scaledMapHeight = WORLD_SIZE * scale;
+          
+          // Center the map on the canvas
+          const mapX = (canvas.width - scaledMapWidth) / 2;
+          const mapY = (canvas.height - scaledMapHeight) / 2;
+          
+          // Draw the scaled map
+          ctx.drawImage(mapImage, mapX, mapY, scaledMapWidth, scaledMapHeight);
+          
+          // Draw all players
+          drawPlayers();
+          
+          // Debug info
+          if (gameState.myPlayer) {
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '12px monospace';
+            ctx.fillText(`Player: ${gameState.myPlayer.username} at (${gameState.myPlayer.x}, ${gameState.myPlayer.y})`, 10, 20);
+            ctx.fillText(`Viewport: (${Math.round(viewport.x)}, ${Math.round(viewport.y)})`, 10, 40);
+            ctx.fillText(`Players: ${Object.keys(gameState.players).length}`, 10, 60);
+            ctx.fillText(`Scale: ${scale.toFixed(2)}`, 10, 80);
+            
+            // Show pressed keys
+            const pressedKeys = Object.entries(keysPressed)
+              .filter(([key, pressed]) => pressed)
+              .map(([key]) => key);
+            ctx.fillText(`Keys pressed: ${pressedKeys.join(', ') || 'none'}`, 10, 100);
+          }
+        }
+
+        function drawPlayers() {
+          Object.values(gameState.players).forEach(player => {
+            drawPlayer(player);
+          });
+        }
+
+        function drawPlayer(player) {
+          const screenPos = worldToScreen(player.x, player.y);
+          
+          // Skip if player is outside viewport
+          if (screenPos.x < -50 || screenPos.x > viewport.width + 50 || 
+              screenPos.y < -50 || screenPos.y > viewport.height + 50) {
+            return;
+          }
+          
+          const avatar = gameState.avatars[player.avatar];
+          if (!avatar) {
+            // Draw a simple placeholder if no avatar
+            drawPlayerPlaceholder(player, screenPos);
+            return;
+          }
+          
+          // Get the correct frame based on direction and animation
+          const direction = player.facing;
+          const frameIndex = player.animationFrame || 0;
+          const frameData = avatar.frames[direction];
+          
+          if (!frameData || !frameData[frameIndex]) {
+            // Draw a simple placeholder if no frame data
+            drawPlayerPlaceholder(player, screenPos);
+            return;
+          }
+          
+          // Try to draw the avatar image
+          drawAvatarImage(player, screenPos, frameData[frameIndex], direction);
+        }
+
+        function drawAvatarImage(player, screenPos, base64Data, direction) {
+          const cacheKey = `${player.avatar}_${direction}_${player.animationFrame || 0}`;
+          
+          loadAvatarImage(base64Data, cacheKey)
+            .then(img => {
+              // Calculate avatar size (maintain aspect ratio)
+              const avatarSize = 32; // Base size
+              const aspectRatio = img.width / img.height;
+              const width = avatarSize;
+              const height = avatarSize / aspectRatio;
+              
+              // Center the avatar on the player position
+              const drawX = screenPos.x - width / 2;
+              const drawY = screenPos.y - height;
+              
+              // Handle west direction by flipping horizontally
+              if (direction === 'west') {
+                ctx.save();
+                ctx.scale(-1, 1);
+                ctx.drawImage(img, -drawX - width, drawY, width, height);
+                ctx.restore();
+              } else {
+                ctx.drawImage(img, drawX, drawY, width, height);
+              }
+              
+              // Draw username label
+              drawUsernameLabel(player.username, screenPos.x, drawY - 5);
+            })
+            .catch(error => {
+              console.warn('Failed to load avatar image, using placeholder:', error);
+              drawPlayerPlaceholder(player, screenPos);
+            });
+        }
+
+        function drawPlayerPlaceholder(player, screenPos) {
+          // Draw a simple colored circle as placeholder
+          ctx.save();
+          ctx.fillStyle = player.id === gameState.playerId ? '#00ff00' : '#ff0000';
+          ctx.beginPath();
+          ctx.arc(screenPos.x, screenPos.y, 16, 0, 2 * Math.PI);
+          ctx.fill();
+          ctx.restore();
+          
+          // Draw username label
+          drawUsernameLabel(player.username, screenPos.x, screenPos.y - 25);
+        }
+
+        function drawUsernameLabel(username, x, y) {
+          ctx.save();
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+          ctx.fillRect(x - username.length * 3, y - 15, username.length * 6, 12);
+          
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '10px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(username, x, y - 3);
+          ctx.restore();
+        }
+
+        function onResize() {
+          setCanvasSizeToViewport();
+          draw();
+        }
+
+        window.addEventListener('resize', onResize);
+        window.addEventListener('keydown', handleKeyDown);
+        window.addEventListener('keyup', handleKeyUp);
+
+        async function loadFirstAvailableImage(sources) {
+          for (const src of sources) {
+            try {
+              const img = await loadImage(src);
+              return img;
+            } catch {
+              // Try next source
+            }
+          }
+          throw new Error('No world map image found. Provide ?map=PATH or place image in a common location.');
+        }
+
+        function loadImage(src) {
+          return new Promise((resolve, reject) => {
+            console.log('Attempting to load image:', src);
+            const img = new Image();
+            img.onload = () => {
+              console.log('Successfully loaded image:', src);
+              resolve(img);
+            };
+            img.onerror = () => {
+              console.error('Failed to load image:', src);
+              reject(new Error('Failed to load image: ' + src));
+            };
+            img.src = src;
+          });
+        }
+
+        // Game loop
+        function gameLoop() {
+          draw();
+          requestAnimationFrame(gameLoop);
+        }
+
+        (async function init() {
+          setCanvasSizeToViewport();
+          try {
+            mapImage = await loadFirstAvailableImage(candidateSources);
+            
+            // Connect to game server
+            connectToGameServer();
+            
+            // Start game loop
+            gameLoop();
+            
+          } catch (err) {
+            console.error(err);
+            ctx.fillStyle = '#202225';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '16px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+            ctx.fillText('World map image not found. Use ?map=PATH or add an image under assets/.', 16, 28);
+          }
+        })();
+      })();
+    </script>
+  </body>
+</html>
